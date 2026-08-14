@@ -379,6 +379,66 @@ For example the TDM-GCC Toolchain can be found [here](https://jmeubank.github.io
 Pass your encryption key via the `_key` argument in the connection string.
 See the [SQLite3MultipleCiphers documentation](https://utelle.github.io/SQLite3MultipleCiphers/docs/configuration/config_sql_pragmas/#pragma-key) for more details.
 
+Encryption is provided by SQLite3MultipleCiphers, which this package bundles by
+default. A build using the `libsqlite3` tag links against a system library
+instead, which may or may not provide encryption, since SQLite3MultipleCiphers
+is also distributed as a drop-in replacement for the stock SQLite shared
+library. Availability is therefore detected at run time rather than assumed
+from the build tags, and both configurations are supported.
+
+If a connection string asks for encryption and the SQLite library in use does
+not provide it, opening fails with an error. Without that check the failure
+would be silent: the cipher pragmas and URI parameters are unknown to a stock
+SQLite build, which ignores both without complaint, so the database would be
+created in plaintext while the caller sees success.
+
+Two connection strings are rejected for the same reason, because neither
+encrypts anything: an empty key (`_key=`), and a cipher configuration argument
+with no key to apply it to (`_cipher=sqlcipher` on its own). Omit `_key`
+entirely to open an unencrypted database, and set both the cipher and the key
+by `PRAGMA` if you would rather keep the key out of the connection string.
+
+Alongside the underscore-prefixed arguments above, SQLite3MultipleCiphers reads
+its own parameters directly from the URI, because the query string is passed
+through for `file:` connection strings. These are the `key`, `hexkey` and
+`textkey` keys, and the cipher settings of the bundled version: `cipher`,
+`cipher_salt`, `algorithm`, `kdf_iter`, `fast_kdf_iter`, `kdf_algorithm`,
+`hmac_algorithm`, `hmac_algorithm_compat`, `hmac_check`, `hmac_use`,
+`hmac_pgno`, `hmac_salt_mask`, `legacy`, `legacy_page_size`, `mc_legacy_wal`,
+`plaintext_header_size`, `mcost`, `pcost` and `tcost`. They are honoured and
+checked in the same way as the underscore-prefixed arguments.
+
+Those native parameters only work in a `file:` connection string. The driver
+removes the query string from every other form before opening the database, so
+they are rejected there rather than silently discarded. Note that this is not
+only a matter of a missing key: `/tmp/db.sqlite?_key=secret&cipher=sqlcipher`
+would encrypt by way of `_key` while quietly ignoring the requested cipher.
+Use the underscore-prefixed arguments, which the driver applies as pragmas and
+which work with any connection string, or write the DSN as a `file:` URI.
+
+SQLite3MultipleCiphers carries its codec in a VFS shim, which it installs as
+the default VFS, so a connection string that names a stock VFS opts out of
+encryption. Encryption arguments are therefore rejected alongside a `vfs`
+argument that is not one of those shims. The shims are named after the VFS they
+wrap, so `vfs=multipleciphers-unix` gives an encrypted database where
+`vfs=unix` would not; omitting `vfs` altogether also works. Connection strings
+that select a VFS without asking for encryption are unaffected.
+
+A `hexkey` given in the URI is additionally required to be an even number of
+hexadecimal digits. SQLite3MultipleCiphers validates `PRAGMA hexkey` but not
+the URI parameter, where it instead decodes up to the first character that is
+not a hex digit; `hexkey=Z` would otherwise be accepted as a zero-length key,
+leaving the database unencrypted.
+
+Key values may not contain a NUL byte, which a connection string can carry by
+percent-encoding it as `%00`. SQLite reads these values as C strings and stops
+at the first NUL, so `key=%00` would key the database with nothing at all,
+and `key=secret%00extra` would silently key it with `secret` alone. Give binary
+keys as the `x'...'` form of `_key`, or as `hexkey` in a `file:` URI.
+
+Note that the key is verified lazily, so an incorrect key surfaces on the first
+query rather than at `sql.Open`.
+
 # User Authentication
 
 ***This is deprecated***

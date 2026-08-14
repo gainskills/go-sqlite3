@@ -30,30 +30,30 @@ func download() (content []byte, err error) {
 
 	var asset *github.ReleaseAsset
 	for _, a := range release.Assets {
-		if strings.HasSuffix(*a.Name, "-amalgamation.zip") {
+		if strings.HasSuffix(a.GetName(), "-amalgamation.zip") {
 			asset = a
 		}
 	}
 
 	if asset == nil {
-		return nil, fmt.Errorf("no amalgamation found in latest SQLite3MultipleCiphers release (%s)", *release.HTMLURL)
+		return nil, fmt.Errorf("no amalgamation found in latest SQLite3MultipleCiphers release (%s)", release.GetHTMLURL())
 	}
 
 	url := asset.GetBrowserDownloadURL()
-
 	fmt.Printf("Downloading %v\n", url)
 	resp, err := http.Get(url)
 	if err != nil {
 		return nil, err
 	}
-
-	// Ready Body Content
-	content, err = io.ReadAll(resp.Body)
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("downloading %s: %s", url, resp.Status)
+	}
+
+	content, err = io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
 	}
-
 	return content, nil
 }
 
@@ -69,19 +69,16 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Download Amalgamation
 	amalgamation, err := download()
 	if err != nil {
 		log.Fatalf("Failed to download: sqlite3mc-amalgamation; %s", err)
 	}
 
-	// Create Amalgamation Zip Reader
 	rAmalgamation, err := zip.NewReader(bytes.NewReader(amalgamation), int64(len(amalgamation)))
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	// Extract Amalgamation
 	for _, zf := range rAmalgamation.File {
 		var f *os.File
 		ext := false
@@ -99,19 +96,22 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
+
 		zr, err := zf.Open()
 		if err != nil {
+			f.Close()
 			log.Fatal(err)
 		}
 
-		_, err = io.WriteString(f, "#ifndef USE_LIBSQLITE3\n")
-		if err != nil {
+		if _, err = io.WriteString(f, "#ifndef USE_LIBSQLITE3\n"); err != nil {
 			zr.Close()
 			f.Close()
 			log.Fatal(err)
 		}
+
 		if ext {
 			scanner := bufio.NewScanner(zr)
+			var writeErr error
 			for scanner.Scan() {
 				text := scanner.Text()
 				if text == `#include "sqlite3.h"` {
@@ -121,12 +121,15 @@ func main() {
 #endif
 `
 				}
-				_, err = fmt.Fprintln(f, text)
-				if err != nil {
+				if _, writeErr = fmt.Fprintln(f, text); writeErr != nil {
 					break
 				}
 			}
-			err = scanner.Err()
+			if writeErr != nil {
+				err = writeErr
+			} else {
+				err = scanner.Err()
+			}
 		} else {
 			_, err = io.Copy(f, zr)
 		}
@@ -135,16 +138,18 @@ func main() {
 			f.Close()
 			log.Fatal(err)
 		}
-		_, err = io.WriteString(f, "#endif // !USE_LIBSQLITE3\n")
-		if err != nil {
+		if _, err = io.WriteString(f, "#endif // !USE_LIBSQLITE3\n"); err != nil {
 			zr.Close()
 			f.Close()
 			log.Fatal(err)
 		}
-		zr.Close()
-		f.Close()
+		if err := zr.Close(); err != nil {
+			f.Close()
+			log.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			log.Fatal(err)
+		}
 		fmt.Printf("Extracted: %v\n", filepath.Base(f.Name()))
 	}
-
-	os.Exit(0)
 }
