@@ -386,6 +386,56 @@ func TestCipherRejectsLateConfiguration(t *testing.T) {
 	}
 }
 
+// Native URI cipher configuration runs inside sqlite3_open_v2 against the URI's
+// cipher (or the default cipher when none is in the URI), whereas the driver's
+// underscore-prefixed PRAGMAs run afterward. Mixing the two phases can apply
+// URI parameters to the wrong cipher or overwrite them with a later _legacy or
+// duplicate PRAGMA.
+func TestCipherRejectsMixedConfiguration(t *testing.T) {
+	for _, param := range []string{
+		"_key=secret&_cipher=sqlcipher&kdf_iter=1000",
+		"_key=secret&_cipher=sqlcipher&fast_kdf_iter=2",
+		"_key=secret&cipher=sqlcipher&_legacy=3&kdf_iter=1000",
+		"_key=secret&cipher=chacha20&_cipher=sqlcipher",
+	} {
+		t.Run(param, func(t *testing.T) {
+			fname := TempFilename(t)
+			defer os.Remove(fname)
+			db, err := sql.Open("sqlite3", "file:"+fname+"?"+param)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := db.Ping(); err == nil {
+				t.Fatal("expected an error when mixing driver and native URI cipher configuration")
+			}
+		})
+	}
+}
+
+func TestCipherRejectsMultipleKeys(t *testing.T) {
+	for _, param := range []string{
+		"key=first&_key=second",
+		"key=first&hexkey=00112233445566778899AABBCCDDEEFF",
+		"key=first&textkey=second",
+		"_key=first&_key=second",
+		"key=first&key=second",
+	} {
+		t.Run(param, func(t *testing.T) {
+			fname := TempFilename(t)
+			defer os.Remove(fname)
+			db, err := sql.Open("sqlite3", "file:"+fname+"?"+param)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := db.Ping(); err == nil {
+				t.Fatal("expected an error when multiple encryption keys are supplied")
+			}
+		})
+	}
+}
+
 func TestCipherConfigurationRoundTrip(t *testing.T) {
 	for _, params := range []string{
 		"_key=secret&_cipher=sqlcipher&_kdf_iter=1000",
@@ -403,6 +453,17 @@ func TestCipherConfigurationRoundTrip(t *testing.T) {
 			db.Close()
 			if err != nil {
 				t.Fatal(err)
+			}
+			// Reopening with SQLCipher's default kdf_iter must fail, proving
+			// kdf_iter=1000 took effect on disk rather than being ignored on both opens.
+			defaultDB, err := sql.Open("sqlite3", "file:"+fname+"?_key=secret&_cipher=sqlcipher")
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = defaultDB.QueryRow("SELECT v FROM test").Scan(new(string))
+			defaultDB.Close()
+			if err == nil {
+				t.Fatal("expected reopen with default kdf_iter to fail")
 			}
 			// Reopen using an unambiguous driver configuration: this verifies
 			// the actual on-disk cipher and KDF, not just PRAGMA output.

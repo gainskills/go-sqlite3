@@ -184,8 +184,9 @@ func nativeCipherParamIn(params url.Values) string {
 
 // checkCipherParams rejects DSNs that ask for encryption in a way that would
 // quietly produce an unencrypted, or differently encrypted, database: a native
-// parameter the driver is about to discard, an empty key, a malformed hex key,
-// or a cipher configuration with no key to apply it to.
+// parameter the driver is about to discard, an empty or duplicate key, a
+// malformed hex key, cipher configuration split across incompatible phases, or
+// a cipher configuration with no key to apply it to.
 //
 // isFileURI reports whether the DSN is a file: URI. Only those keep their
 // query string; the driver removes it from every other DSN before opening the
@@ -228,37 +229,60 @@ func checkCipherParams(params url.Values, isFileURI bool) error {
 		return fmt.Errorf("Invalid DSN: vfs=%s carries no encryption codec; use vfs=%s-%s, or omit vfs to use the default", vfs, cipherVFSName, vfs)
 	}
 
-	keyed := false
+	keyParam := ""
 	nativeKey := ""
 	for _, name := range cipherKeyParams {
-		if _, ok := params[name]; !ok {
+		values, ok := params[name]
+		if !ok {
 			continue
 		}
-		value := params.Get(name)
-		if value == "" {
-			return fmt.Errorf("Invalid DSN: %s is empty, omit it entirely to open an unencrypted database", name)
+		for _, value := range values {
+			if value == "" {
+				return fmt.Errorf("Invalid DSN: %s is empty, omit it entirely to open an unencrypted database", name)
+			}
+			if name == "hexkey" && !isHexKey(value) {
+				return fmt.Errorf("Invalid DSN: hexkey must be an even number of hexadecimal digits")
+			}
 		}
-		if name == "hexkey" && !isHexKey(value) {
-			return fmt.Errorf("Invalid DSN: hexkey must be an even number of hexadecimal digits")
+		if len(values) > 1 {
+			return fmt.Errorf("Invalid DSN: %s is specified more than once", name)
 		}
-		keyed = true
+		if keyParam != "" {
+			return fmt.Errorf("Invalid DSN: cannot combine %s and %s; specify only one encryption key", keyParam, name)
+		}
+		keyParam = name
 		if name != "_key" {
 			nativeKey = name
 		}
 	}
-	if keyed {
-		// Native URI keys are applied inside sqlite3_open_v2. Driver cipher
-		// configuration is applied later, so it cannot configure that key.
-		// Require callers to use _key with driver configuration, or keep
-		// both key and configuration on the native URI path.
-		if nativeKey != "" {
-			for _, config := range cipherConfigParams {
-				if strings.HasPrefix(config, "_") {
-					if _, ok := params[config]; ok {
-						return fmt.Errorf("Invalid DSN: %s is applied after native URI key %s; use _key with driver cipher configuration, or native URI configuration with the native key", config, nativeKey)
-					}
-				}
+	if keyParam != "" {
+		driverConfig := ""
+		nativeConfig := ""
+		for _, config := range cipherConfigParams {
+			if _, ok := params[config]; !ok {
+				continue
 			}
+			if strings.HasPrefix(config, "_") {
+				if driverConfig == "" {
+					driverConfig = config
+				}
+			} else if nativeConfig == "" {
+				nativeConfig = config
+			}
+		}
+		// Native URI keys are applied inside sqlite3_open_v2. Driver cipher
+		// configuration is applied later as PRAGMAs, so it cannot configure
+		// that key.
+		if nativeKey != "" && driverConfig != "" {
+			return fmt.Errorf("Invalid DSN: %s is applied after native URI key %s; use _key with driver cipher configuration, or native URI configuration with the native key", driverConfig, nativeKey)
+		}
+		// Native URI cipher configuration runs inside sqlite3_open_v2 against
+		// the URI's cipher (or the default cipher when none is in the URI),
+		// whereas driver cipher PRAGMAs run afterward. Mixing the two phases
+		// can apply URI parameters to the wrong cipher or overwrite them with a
+		// later PRAGMA.
+		if driverConfig != "" && nativeConfig != "" {
+			return fmt.Errorf("Invalid DSN: cannot mix driver cipher configuration (%s) and native URI cipher configuration (%s); configure encryption entirely with underscore-prefixed options or entirely with native URI options", driverConfig, nativeConfig)
 		}
 		return nil
 	}
