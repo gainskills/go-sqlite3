@@ -229,6 +229,7 @@ func checkCipherParams(params url.Values, isFileURI bool) error {
 	}
 
 	keyed := false
+	nativeKey := ""
 	for _, name := range cipherKeyParams {
 		if _, ok := params[name]; !ok {
 			continue
@@ -241,8 +242,24 @@ func checkCipherParams(params url.Values, isFileURI bool) error {
 			return fmt.Errorf("Invalid DSN: hexkey must be an even number of hexadecimal digits")
 		}
 		keyed = true
+		if name != "_key" {
+			nativeKey = name
+		}
 	}
 	if keyed {
+		// Native URI keys are applied inside sqlite3_open_v2. Driver cipher
+		// configuration is applied later, so it cannot configure that key.
+		// Require callers to use _key with driver configuration, or keep
+		// both key and configuration on the native URI path.
+		if nativeKey != "" {
+			for _, config := range cipherConfigParams {
+				if strings.HasPrefix(config, "_") {
+					if _, ok := params[config]; ok {
+						return fmt.Errorf("Invalid DSN: %s is applied after native URI key %s; use _key with driver cipher configuration, or native URI configuration with the native key", config, nativeKey)
+					}
+				}
+			}
+		}
 		return nil
 	}
 	for _, name := range cipherConfigParams {

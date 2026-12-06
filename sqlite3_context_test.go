@@ -79,6 +79,21 @@ func TestRowsContextCancelDuringStep(t *testing.T) {
 	}
 }
 
+func TestRowsContextCancelBeforeFirstNext(t *testing.T) {
+	conn := openContextTestConn(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rows, err := conn.QueryContext(ctx, "SELECT 1 UNION ALL SELECT 2", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	cancel()
+	if err := rows.Next(make([]driver.Value, 1)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first Next error = %v, want context.Canceled", err)
+	}
+}
+
 func TestRowsContextCancelBetweenRows(t *testing.T) {
 	conn := openContextTestConn(t)
 	ctx, cancel := context.WithCancel(context.Background())

@@ -2893,6 +2893,8 @@ func (s *SQLiteStmt) marshalFusedArgs(args []driver.NamedValue, cargs []C.sqlite
 		case []byte:
 			need += len(v)
 		case time.Time:
+			// Estimate without formatting twice. The copy below checks the
+			// actual size and falls back if a custom layout expands further.
 			need += len(SQLiteTimestampFormats[0]) + 16
 		}
 	}
@@ -2912,7 +2914,12 @@ func (s *SQLiteStmt) marshalFusedArgs(args []driver.NamedValue, cargs []C.sqlite
 		buf = unsafe.Slice((*byte)(s.argBuf), s.argBufCap)
 	}
 	off := 0
-	putBytes := func(a *C.sqlite3_go_col, b []byte) {
+	putBytes := func(a *C.sqlite3_go_col, b []byte) bool {
+		// A custom time layout can produce more bytes than its estimate,
+		// including bytes that would consume room for a later argument.
+		if len(b) > len(buf)-off {
+			return false
+		}
 		// A NULL pointer would bind SQL NULL, so empty values point at
 		// the buffer base (the C side never dereferences n == 0).
 		a.ptr = s.argBuf
@@ -2921,6 +2928,7 @@ func (s *SQLiteStmt) marshalFusedArgs(args []driver.NamedValue, cargs []C.sqlite
 			off += copy(buf[off:], b)
 		}
 		a.n = C.int(len(b))
+		return true
 	}
 	for i := range args {
 		a := &cargs[i]
@@ -2945,7 +2953,9 @@ func (s *SQLiteStmt) marshalFusedArgs(args []driver.NamedValue, cargs []C.sqlite
 				return false
 			}
 			a.typ = C.SQLITE_TEXT
-			putBytes(a, unsafe.Slice(unsafe.StringData(v), len(v)))
+			if !putBytes(a, unsafe.Slice(unsafe.StringData(v), len(v))) {
+				return false
+			}
 		case []byte:
 			if v == nil {
 				a.typ = C.SQLITE_NULL
@@ -2955,11 +2965,15 @@ func (s *SQLiteStmt) marshalFusedArgs(args []driver.NamedValue, cargs []C.sqlite
 				return false
 			}
 			a.typ = C.SQLITE_BLOB
-			putBytes(a, v)
+			if !putBytes(a, v) {
+				return false
+			}
 		case time.Time:
 			var tmp [64]byte
 			a.typ = C.SQLITE_TEXT
-			putBytes(a, v.AppendFormat(tmp[:0], SQLiteTimestampFormats[0]))
+			if !putBytes(a, v.AppendFormat(tmp[:0], SQLiteTimestampFormats[0])) {
+				return false
+			}
 		default:
 			return false
 		}
@@ -3208,6 +3222,9 @@ func (rc *SQLiteRows) Next(dest []driver.Value) error {
 	}
 
 	if rv := rc.pendingStep; rv >= 0 {
+		if err := rc.ctx.Err(); err != nil {
+			return err
+		}
 		rc.pendingStep = -1
 		filled := rc.pendingFilled
 		rc.pendingFilled = false

@@ -416,6 +416,13 @@ would encrypt by way of `_key` while quietly ignoring the requested cipher.
 Use the underscore-prefixed arguments, which the driver applies as pragmas and
 which work with any connection string, or write the DSN as a `file:` URI.
 
+Native URI keys are applied when SQLite opens the database, before the driver's
+underscore-prefixed cipher configuration. Combining `key`, `hexkey`, or
+`textkey` with options such as `_cipher` or `_kdf_iter` is therefore rejected:
+those options would be applied too late to configure the key. Use `_key` with
+the driver options, or use native URI key and configuration options together
+(for example, `file:db.sqlite?key=secret&cipher=sqlcipher`).
+
 SQLite3MultipleCiphers carries its codec in a VFS shim, which it installs as
 the default VFS, so a connection string that names a stock VFS opts out of
 encryption. Encryption arguments are therefore rejected alongside a `vfs`

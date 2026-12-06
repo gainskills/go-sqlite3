@@ -360,3 +360,64 @@ func TestCipherRejectsMalformedHexKey(t *testing.T) {
 		}
 	}
 }
+
+// Native URI keys are applied during sqlite3_open_v2, before the driver's
+// underscore-prefixed configuration PRAGMAs. Mixing those paths can silently
+// encrypt using different settings from those requested.
+func TestCipherRejectsLateConfiguration(t *testing.T) {
+	for _, param := range []string{
+		"key=secret&_cipher=sqlcipher",
+		"textkey=secret&_kdf_iter=1000",
+		"hexkey=00112233445566778899AABBCCDDEEFF&_legacy=1",
+		"key=secret&_plaintext_header_size=32",
+	} {
+		t.Run(param, func(t *testing.T) {
+			fname := TempFilename(t)
+			defer os.Remove(fname)
+			db, err := sql.Open("sqlite3", "file:"+fname+"?"+param)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := db.Ping(); err == nil {
+				t.Fatal("expected an error for driver cipher configuration applied after a native URI key")
+			}
+		})
+	}
+}
+
+func TestCipherConfigurationRoundTrip(t *testing.T) {
+	for _, params := range []string{
+		"_key=secret&_cipher=sqlcipher&_kdf_iter=1000",
+		"key=secret&cipher=sqlcipher&kdf_iter=1000",
+		"_key=secret&cipher=sqlcipher&kdf_iter=1000",
+	} {
+		t.Run(params, func(t *testing.T) {
+			fname := TempFilename(t)
+			defer os.Remove(fname)
+			db, err := sql.Open("sqlite3", "file:"+fname+"?"+params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = db.Exec("CREATE TABLE test (v TEXT); INSERT INTO test VALUES ('stored')")
+			db.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Reopen using an unambiguous driver configuration: this verifies
+			// the actual on-disk cipher and KDF, not just PRAGMA output.
+			db, err = sql.Open("sqlite3", "file:"+fname+"?_key=secret&_cipher=sqlcipher&_kdf_iter=1000")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var got string
+			if err := db.QueryRow("SELECT v FROM test").Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != "stored" {
+				t.Fatalf("got %q, want stored", got)
+			}
+		})
+	}
+}
