@@ -3135,6 +3135,15 @@ func (rc *SQLiteRows) finishStepping() {
 	conn.mu.Unlock()
 }
 
+// withActiveRows releases cancellation ownership even if step panics in Go.
+// A user callback must not unwind through SQLite's C stack: doing so skips
+// SQLite's own cleanup, including releasing its connection mutex.
+func (rc *SQLiteRows) withActiveRows(step func()) {
+	rc.startStepping()
+	defer rc.finishStepping()
+	step()
+}
+
 func (s *SQLiteStmt) cacheMetadata() bool {
 	return !s.cls || s.cacheKey != ""
 }
@@ -3310,11 +3319,9 @@ func (rc *SQLiteRows) bindAndFirstStepLocked(args []driver.NamedValue) (C.int, e
 	if rc.ctx.Done() == nil {
 		rv = step()
 	} else {
-		rv = func() C.int {
-			rc.startStepping()
-			defer rc.finishStepping()
-			return step()
-		}()
+		rc.withActiveRows(func() {
+			rv = step()
+		})
 	}
 	if err := rc.ctx.Err(); err != nil {
 		rc.stopWatchingCancellation()
@@ -3354,9 +3361,11 @@ func (rc *SQLiteRows) bindAndFirstStepLocked(args []driver.NamedValue) (C.int, e
 }
 
 func (rc *SQLiteRows) stepCancellableLocked(ncol int) C.int {
-	rc.startStepping()
-	defer rc.finishStepping()
-	return C._sqlite3_step_values(rc.s.s, C.int(ncol), rc.colvals)
+	var rv C.int
+	rc.withActiveRows(func() {
+		rv = C._sqlite3_step_values(rc.s.s, C.int(ncol), rc.colvals)
+	})
+	return rv
 }
 
 func (rc *SQLiteRows) readStepResult(dest []driver.Value, rv C.int, filled bool) error {

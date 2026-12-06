@@ -264,32 +264,34 @@ func TestRowsContextCancelAndClose(t *testing.T) {
 
 func TestRowsContextPanicClearsActiveRows(t *testing.T) {
 	conn := openContextTestConn(t)
-	const panicValue = "context test panic"
-	if err := conn.RegisterFunc("context_cancel_panic", func() int64 {
-		panic(panicValue)
-	}, false); err != nil {
-		t.Fatalf("register function: %v", err)
+	rows, err := conn.Query("SELECT 1", nil)
+	if err != nil {
+		t.Fatalf("query: %v", err)
 	}
+	defer rows.Close()
+	rc := rows.(*SQLiteRows)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// The first step runs inside QueryContext, so the panic surfaces
-	// there rather than at Next.
+	// Exercise the guard used by both cancellable stepping paths. Panicking
+	// from a SQL callback would unwind through C, bypassing SQLite's native
+	// mutex cleanup and making a later Close hang on another OS thread.
+	const panicValue = "context test panic"
 	var gotPanic any
 	func() {
 		defer func() {
 			gotPanic = recover()
 		}()
-		rows, err := conn.QueryContext(ctx, "SELECT context_cancel_panic()", nil)
-		if err != nil {
-			t.Fatalf("query: %v", err)
-		}
-		defer rows.Close()
-		_ = rows.Next(make([]driver.Value, 1))
+		rc.withActiveRows(func() {
+			conn.mu.Lock()
+			activeRows := conn.activeRows
+			conn.mu.Unlock()
+			if activeRows != rc {
+				t.Fatalf("active rows during step = %p, want %p", activeRows, rc)
+			}
+			panic(panicValue)
+		})
 	}()
 	if gotPanic != panicValue {
-		t.Fatalf("Next panic = %v, want %q", gotPanic, panicValue)
+		t.Fatalf("step panic = %v, want %q", gotPanic, panicValue)
 	}
 
 	conn.mu.Lock()
